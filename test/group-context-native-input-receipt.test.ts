@@ -155,6 +155,29 @@ describe('native input consumption receipt (session resolution)', () => {
     nativeSessionId: extra.nativeSessionId, workerGeneration: extra.workerGeneration,
   });
 
+  it('consumes a TRAE native receipt in its exact generation and native epoch while rejecting other identities and unknown proof kinds', () => {
+    const turnId = 'om_traex';
+    const cliId = 'traex';
+    const nativeSessionId = 'native_traex';
+    const epoch = groupContextEpoch(base.sessionId, nativeSessionId, cliId, turnId);
+    writePreparedGroupContext({ appId: base.appId, chatId: base.chatId, turnId,
+      createdAt: Date.now(), body: '', includedSeqs: [4, 5], nativeInputSeqs: [6],
+      throughSeq: 6, incomplete: false, epoch }, dir);
+    const binding = { appId: base.appId, chatId: base.chatId, turnId, sessionId: base.sessionId, epoch };
+    bindGroupContextDelivery(binding, dir);
+    const reserved = bindGroupContextWorkerGeneration(binding, 3, dir)!;
+    const current = { ...base, cliId, turnId, nativeSessionId, workerGeneration: 3 };
+    const nativeProof = { kind: 'traex_transcript_user_record' as const, nativeTurnId: 'native_turn' };
+    expect(confirmNativeGroupContextInput({ ...current, workerGeneration: 2 }, nativeProof, dir)).toBe(false);
+    expect(confirmNativeGroupContextInput({ ...current, nativeSessionId: 'foreign_native' }, nativeProof, dir)).toBe(false);
+    expect(confirmGroupContextNativeInput({ ...reserved, epoch: 'foreign_epoch' }, nativeProof, dir)).toBe(false);
+    expect(confirmNativeGroupContextInput(current, { kind: 'ipc_arrival' as any }, dir)).toBe(false);
+    expect(getDeliveredGroupContextSeqs(base.appId, base.chatId, base.sessionId, epoch, dir)).toEqual([]);
+    expect(confirmNativeGroupContextInput(current, nativeProof, dir)).toBe(true);
+    expect(getDeliveredGroupContextSeqs(base.appId, base.chatId, base.sessionId, epoch, dir)).toEqual([4, 5, 6]);
+    expect(readGroupContextDeliveryReceipt(base.appId, base.chatId, turnId, dir, epoch)?.proof).toEqual(nativeProof);
+  });
+
   it('promotes a cold first turn with the worker-reported native id and covers it immediately', () => {
     prepareBound('om_first');
     expect(confirmNativeGroupContextInput(identity('om_first', { nativeSessionId: 'native_first', workerGeneration: 1 }), { kind: 'claude_transcript_user_record' }, dir)).toBe(true);

@@ -411,6 +411,10 @@ export interface CodexBridgeEvent {
    * messages into one running turn; different message ids are real steering
    * inputs, while mirrors of the same message must remain idempotent. */
   sourceMessageId?: string;
+  /** A complete native user mirror of an earlier id-less user record.
+   * Present only on a drainer-verified mirror, never lifecycle-only binds.
+   * `text` and this event's timestamp belong to the native mirror itself. */
+  userMirrorOf?: { uuid: string; timestampMs: number };
   /** The transcript parser has positive evidence that this user record starts
    * a distinct native turn while an older id-less turn remains open. */
   preserveCollecting?: boolean;

@@ -62,6 +62,7 @@ export function workerSubmitHarness() {
     setCaptureIdentity: vi.fn(), markActiveTurnStarted: vi.fn(),
     inflightInputs: { onWrite: vi.fn(), forget: vi.fn(), retire: vi.fn() },
     noteCliInputWritten: vi.fn(), writeCliPidMarker: vi.fn(), publishSandboxRelayCapability: vi.fn(),
+    acknowledgeNativeInputConsumed: vi.fn(),
     currentUsageLimitSnapshot: () => ({}), codexBridgeQueue: queue,
     bridgeQueue: { peek: () => [] },
     codexBridgeMarkPendingTurn: (

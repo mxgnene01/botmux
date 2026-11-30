@@ -1200,7 +1200,11 @@ export function drainTraexRollout(
               ...(sourceMessageId ? { sourceMessageId } : {}),
             };
           } else if (expectedMirror?.expected === 'item' && sourceTurnId) {
-            events.push({ ...base, kind: 'turn_bind', text: '', sourceTurnId,
+            events.push({ ...base, kind: 'turn_bind', text: userText, sourceTurnId,
+              ...(expectedMirror.agentStateKey ? { userMirrorOf: {
+                uuid: expectedMirror.agentStateKey, timestampMs: expectedMirror.timestampMs,
+              } } : {}),
+              ...(inputTextAliases ? { inputTextAliases } : {}),
               ...(sourceMessageId ? { sourceMessageId } : {}) });
           } else if (!expectedMirror) {
             const preserveCollecting = shouldPreserveUnboundLegacyPredecessor(

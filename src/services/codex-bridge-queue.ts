@@ -129,6 +129,9 @@ export interface CodexPendingTurn {
    *  the lower bound of the "did `botmux send` happen for this turn?"
    *  window. Optional only for legacy / test-injected turns. */
   markTimeMs?: number;
+  /** Native timestamps are precise for these live writes. A record from
+   * before this mark cannot start it, even if its text is identical. */
+  nativeUserStartNotBeforeMs?: number;
   /** Monotonic submission order within this queue. Queue rows move ahead of
    * unstarted/passed marks, so their current array position is not FIFO proof.
    * Restored marks use a negative range older than every pre-attach live mark. */
@@ -143,7 +146,7 @@ export interface CodexPendingTurn {
    *  semantics intentionally serve the outbound-send suppression window. */
   transcriptStartTimeMs?: number;
   /** Exact native user record corroborated at the actual attribution edge. */
-  nativeUserProof?: { uuid: string; hash: string; timestampMs: number };
+  nativeUserProof?: { uuid: string; hash: string; timestampMs: number; sourceTurnId?: string };
   /** Local observation time for a task_started-only provisional claim. Cleared
    *  once the fingerprinted user record corroborates the claim. */
   provisionalTaskStartedAtMs?: number;
@@ -383,6 +386,7 @@ export class CodexBridgeQueue {
   ) {}
 
   private matchesUserInput(turn: CodexPendingTurn, event: CodexBridgeEvent): boolean {
+    if (turn.nativeUserStartNotBeforeMs !== undefined && event.timestampMs < turn.nativeUserStartNotBeforeMs) return false;
     if (event.inputTextAliases !== undefined) {
       if (turn.inputTextHash === undefined && turn.submittedInputTextHash === undefined) return false;
       return [event.text, ...event.inputTextAliases]
@@ -402,6 +406,7 @@ export class CodexBridgeQueue {
    *  link both pass. Driver-proved aliases are already exact. A restored mark
    *  has only its digest (older journals: nothing, and it never matches). */
   private exactlyMatchesUserInput(turn: CodexPendingTurn, event: CodexBridgeEvent): boolean {
+    if (turn.nativeUserStartNotBeforeMs !== undefined && event.timestampMs < turn.nativeUserStartNotBeforeMs) return false;
     if (event.inputTextAliases !== undefined) return this.matchesUserInput(turn, event);
     if (!turn.contentFingerprint && turn.inputTextHash === undefined
       && !turn.wholeInputHash && !turn.nativeInputText && !turn.submittedInputText) {
@@ -726,6 +731,7 @@ export class CodexBridgeQueue {
       uuid: ev.uuid,
       hash: createHash('sha256').update(ev.text).digest('hex'),
       timestampMs: ev.timestampMs,
+      ...(ev.sourceTurnId ? { sourceTurnId: ev.sourceTurnId } : {}),
     };
     if (turn.exactUserInputMatch === true && (prevExact !== true || turn.sourceSessionId !== prevSid)) {
       try { this.turnStartObserver?.(turn, { exactUserInputMatch: true }); } catch { /* observer only */ }
@@ -762,6 +768,7 @@ export class CodexBridgeQueue {
     linkRefMode?: 'observe' | 'enabled',
     requireExactInput = false,
     submittedMessage?: string,
+    requireFreshUserInput = false,
   ): void {
     const normalisedSubmitted = submittedMessage && submittedMessage !== message
       ? normaliseForFingerprint(submittedMessage)
@@ -784,6 +791,7 @@ export class CodexBridgeQueue {
       ...(trackExactHash ? { inputTextHash: exactInputHash(message) } : {}),
       ...(submittedHash ? { submittedInputTextHash: submittedHash } : {}),
       markTimeMs,
+      ...(requireFreshUserInput ? { nativeUserStartNotBeforeMs: markTimeMs } : {}),
       recoveryJsonlPathAtMark: recoveryCursorAtMark?.jsonlPath,
       recoveryOffsetAtMark: recoveryCursorAtMark?.offsetAtMark,
       unconfirmedAttributionStartedAtMs: markTimeMs,
@@ -1390,6 +1398,36 @@ export class CodexBridgeQueue {
     // id-less turn. Reject it before any compatibility fallback can run.
     if (ev.sourceTurnId && this.isClosedNativeTurn(ev.sourceSessionId, ev.sourceTurnId)) return;
     if (ev.kind === 'turn_bind') {
+      if (ev.userMirrorOf) {
+        if (!ev.userMirrorOf.uuid || !Number.isFinite(ev.userMirrorOf.timestampMs)
+          || !Number.isFinite(ev.timestampMs)) return;
+        // A lifecycle-only bind cannot strengthen user evidence. Match the
+        // actual earlier user record and the mirror's entire input before
+        // adding a native id; never borrow an old mirror's id for a fresh user.
+        const mirrorOf = ev.userMirrorOf;
+        const target = this.queue.find(turn => turn.started && turn.finalText === undefined
+          && turn.exactUserInputMatch === true && turn.provisionalTaskStartedAtMs === undefined
+          && turn.nativeUserProof?.uuid === mirrorOf.uuid
+          && turn.nativeUserProof.timestampMs === mirrorOf.timestampMs);
+        const proof = target?.nativeUserProof;
+        if (!target || !proof || !ev.sourceTurnId || !ev.sourceSessionId
+          || target.sourceSessionId !== ev.sourceSessionId
+          || (target.sourceTurnId && target.sourceTurnId !== ev.sourceTurnId)
+          || (proof.sourceTurnId && proof.sourceTurnId !== ev.sourceTurnId)
+          || ev.timestampMs < proof.timestampMs
+          || !this.exactlyMatchesUserInput(target, ev)
+          || proof.hash !== createHash('sha256').update(ev.text).digest('hex')) return;
+        target.sourceTurnId = ev.sourceTurnId;
+        if (ev.sourceMessageId) target.sourceMessageId = ev.sourceMessageId;
+        this.rememberNativeUserMessage(ev);
+        if (!proof.sourceTurnId) {
+          // Keep the first user's timestamp: the mirror cannot wash away its
+          // write boundary. The mirror's own timestamp was checked above.
+          target.nativeUserProof = { ...proof, sourceTurnId: ev.sourceTurnId };
+          try { this.turnStartObserver?.(target, { exactUserInputMatch: true }); } catch { /* observer only */ }
+        }
+        return;
+      }
       // A provider may expose its stable turn id only in a duplicate user
       // record after an id-less legacy record already started the turn. Bind
       // that id without treating the mirror as another user/steer boundary.
@@ -1534,8 +1572,15 @@ export class CodexBridgeQueue {
         ? collecting
         : null;
       if (provisional) {
+        const nativeTurnConflict = !!provisional.sourceTurnId && !!ev.sourceTurnId
+          && provisional.sourceTurnId !== ev.sourceTurnId;
         const collectingTooOld = provisional.markTimeMs !== undefined
           && ev.timestampMs < provisional.markTimeMs - UNMATCHED_REPLAY_WINDOW_MS;
+        // Timestamp skew cannot make a different native turn corroborate this
+        // start. An explicitly older record must not roll back an adopt claim
+        // either, or it could be replayed as a new local input.
+        if (nativeTurnConflict && provisional.markTimeMs !== undefined
+          && ev.timestampMs < provisional.markTimeMs) return;
         // Adopt: another unstarted mark is this record's whole input, so the
         // native start belongs to that input and the claim sits on one that
         // never arrived. A prefix-only match (both open with the same link)
@@ -1543,7 +1588,7 @@ export class CodexBridgeQueue {
         // claimed head be passed.
         const wholeInputElsewhere = this.wholeInputSuccessor(ev, [provisional]) !== undefined;
         const exactUserInputMatch = this.exactlyMatchesUserInput(provisional, ev);
-        const collectingFingerprintOk = this.matchesUserInput(provisional, ev)
+        const collectingFingerprintOk = !nativeTurnConflict && this.matchesUserInput(provisional, ev)
           && (exactUserInputMatch || !wholeInputElsewhere);
         if (!collectingTooOld && collectingFingerprintOk) {
           provisional.transcriptStartTimeMs = ev.timestampMs;
@@ -1552,7 +1597,8 @@ export class CodexBridgeQueue {
           provisional.provisionalTaskStartedAtMs = undefined;
           provisional.taskStartedRollbackAtMs = undefined;
           provisional.exactUserInputMatch = exactUserInputMatch;
-          provisional.nativeUserProof = { uuid: ev.uuid, hash: createHash('sha256').update(ev.text).digest('hex'), timestampMs: ev.timestampMs };
+          provisional.nativeUserProof = { uuid: ev.uuid, hash: createHash('sha256').update(ev.text).digest('hex'), timestampMs: ev.timestampMs,
+            ...(ev.sourceTurnId ? { sourceTurnId: ev.sourceTurnId } : {}) };
           if (!provisional.sourceSessionId && ev.sourceSessionId) {
             provisional.sourceSessionId = ev.sourceSessionId;
           }
@@ -1667,7 +1713,8 @@ export class CodexBridgeQueue {
         next!.sourceMessageId = ev.sourceMessageId;
         this.rememberNativeUserMessage(ev);
         next!.transcriptStartTimeMs = ev.timestampMs;
-        next!.nativeUserProof = { uuid: ev.uuid, hash: createHash('sha256').update(ev.text).digest('hex'), timestampMs: ev.timestampMs };
+        next!.nativeUserProof = { uuid: ev.uuid, hash: createHash('sha256').update(ev.text).digest('hex'), timestampMs: ev.timestampMs,
+          ...(ev.sourceTurnId ? { sourceTurnId: ev.sourceTurnId } : {}) };
         // Anchor the bridge-fallback suppression window to when the turn
         // ACTUALLY started processing (the transcript user event's
         // timestamp), not when the worker marked it. With type-ahead the

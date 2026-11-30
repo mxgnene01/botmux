@@ -54,6 +54,8 @@ jobs:
             test/tmux-pipe-backend.test.ts
             test/traex-adopt-native-command-gate.test.ts
             test/traex-adapter-submit.test.ts
+            test/worker-traex-native-input-receipt.test.ts
+            test/group-context-native-input-receipt.test.ts
             test/traex-shared-adopt-flow.test.ts
             test/traex-adopt-rotation.test.ts
             test/traex-transcript.test.ts

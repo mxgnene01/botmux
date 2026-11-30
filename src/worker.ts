@@ -4184,6 +4184,8 @@ function observeAuthoritativeStructuredTurnStart(
     provisionalTaskStartedAtMs?: number;
     exactUserInputMatch?: boolean;
     sourceSessionId?: string;
+    sourceTurnId?: string;
+    nativeUserProof?: { timestampMs: number; sourceTurnId?: string };
     isLocal?: boolean;
     restoredFromJournal?: boolean;
   },
@@ -4208,6 +4210,19 @@ function observeAuthoritativeStructuredTurnStart(
       || !inputDeliveryObservedCliSessionId
       || turn.sourceSessionId === inputDeliveryObservedCliSessionId)) {
     const cliSessionId = turn.sourceSessionId;
+    // TRAE's submit-time history also contains parked inputs. Only this exact
+    // native user record proves the input was consumed by a native turn. Use
+    // the same receipt boundary as the other CLI families so a queued IM turn
+    // can take reply/authority ownership once its predecessor has ended.
+    const writeStartedAtMs = inputDeliveryEvidence.writeStartedAtMs({
+      turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt, cliGeneration: cliSpawnGeneration,
+    });
+    if (lastInitConfig?.cliId === 'traex' && cliSessionId && turn.sourceTurnId
+      && turn.nativeUserProof?.sourceTurnId === turn.sourceTurnId
+      && writeStartedAtMs !== undefined && turn.nativeUserProof.timestampMs >= writeStartedAtMs) {
+      acknowledgeNativeInputConsumed(turn.turnId, 'traex_transcript_user_record',
+        cliSessionId, turn.sourceTurnId, turn.dispatchAttempt);
+    }
     inputDeliveryEvidence.observeAuthoritativeReceipt(
       { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt, cliGeneration: cliSpawnGeneration },
       { evidence: 'structured-transcript', ...(cliSessionId ? { cliSessionId } : {}) },
@@ -20212,6 +20227,7 @@ function codexBridgeMarkPendingTurn(
     linkRefMode,
     requireExactInput,
     submittedMessage,
+    structuredBridgeIs('traex'),
   );
   checkpointCodexAdoptRecovery();
   checkpointStructuredBridgeRecovery();
@@ -31842,8 +31858,9 @@ async function flushPending(): Promise<void> {
                   return true;
                 } } : {}),
                 onInputPrepared: content => { submittedText = content; },
-                ...(lastInitConfig?.cliId === 'codex'
-                  && !lastInitConfig.adoptMode && lastInitConfig.promptInjection !== 'none'
+                ...((lastInitConfig?.cliId === 'traex'
+                  || (lastInitConfig?.cliId === 'codex'
+                    && !lastInitConfig.adoptMode && lastInitConfig.promptInjection !== 'none'))
                   ? { correlateTranscript: true as const } : {}),
                 ...(item.trustedCaller ? { trustedCaller: item.trustedCaller } : {}),
                 ...(item.codexAppSteerable ? { codexAppSteerable: true } : {}),

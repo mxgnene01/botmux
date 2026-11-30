@@ -17,6 +17,7 @@ import { waitForWorkerMessage } from './helpers/worker-ipc-waiter.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
 import { createBracketedPasteCollector } from './helpers/bracketed-paste-collector.js';
+import { stripTraexInputCorrelation } from '../src/services/traex-skill-input.js';
 
 const children = new Set<ChildProcess>();
 const tempDirs = new Set<string>();
@@ -97,7 +98,8 @@ function rolloutTerminal(turnId: string): string {
 }
 
 function readSubmissions(path: string): Array<{ pid: number; text: string }> {
-  return readJsonLines<{ pid: number; text: string }>(path);
+  return readJsonLines<{ pid: number; text: string }>(path)
+    .map(row => ({ ...row, text: stripTraexInputCorrelation(row.text) }));
 }
 
 describe('TraeX transcript-terminal / PTY-readiness desync reproduction', () => {

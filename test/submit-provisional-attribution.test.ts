@@ -89,6 +89,7 @@ describe('structured submit attribution across provisional native starts', () =>
     expect(h.queue.peek()[0]).toMatchObject({ started: true, provisionalTaskStartedAtMs: 57_000 });
     expect(h.queue.peek()[0].transcriptStartTimeMs).toBeUndefined();
     expect(h.inputDeliveryEvidence.authoritativeReceipt(h.key)).toBeUndefined();
+    expect(h.scope.acknowledgeNativeInputConsumed).not.toHaveBeenCalled();
     await vi.advanceTimersToNextTimerAsync();
     expect(h.submitFailureChains.size()).toBe(1);
     expect(h.onConfirmed).not.toHaveBeenCalled();
@@ -120,6 +121,8 @@ describe('structured submit attribution across provisional native starts', () =>
     expect(h.evidence()).toBeUndefined();
     h.user(input);
     expect(h.inputDeliveryEvidence.authoritativeReceipt(h.key)).toMatchObject({ evidence: 'structured-transcript', cliSessionId: nativeSessionId });
+    expect(h.scope.acknowledgeNativeInputConsumed).toHaveBeenCalledExactlyOnceWith(
+      'delivery', 'traex_transcript_user_record', nativeSessionId, 'native-unverified', undefined);
     expect(h.evidence()).toBe('structured-transcript');
     await vi.advanceTimersToNextTimerAsync();
     expect(h.submitFailureChains.size()).toBe(0);

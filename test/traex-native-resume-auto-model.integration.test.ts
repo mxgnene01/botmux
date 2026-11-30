@@ -6,6 +6,8 @@ import { spawnLoadedSourceWorker, SOURCE_WORKER_LOAD_TIMEOUT_MS } from './helper
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
+import { execFileSync } from 'node:child_process';
+import { workerTmuxArgs } from './helpers/worker-tmux-session.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
 import type { WorkerToDaemon } from '../src/types.js';
 
@@ -103,7 +105,7 @@ if (process.argv[2] === 'app-server') {
       const messages: WorkerToDaemon[] = [];
       const logs: string[] = [];
       const env = privateTmuxEnv(root, {
-        HOME: root, TRAE_HOME: traeHome, SESSION_DATA_DIR: dataDir,
+        HOME: root, SHELL: '/bin/bash', TRAE_HOME: traeHome, SESSION_DATA_DIR: dataDir,
         BOTMUX_SESSION_ID: sessionId, CLI_EXTRA_ARGS: '', LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'test',
       });
       const source = spawnLoadedSourceWorker({ cwd: resolve('.'), env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
@@ -114,7 +116,15 @@ if (process.argv[2] === 'app-server') {
       const wait = async (predicate: () => boolean, label: string, ms = 15_000) => {
         const deadline = Date.now() + ms;
         while (!predicate()) {
-          if (Date.now() >= deadline || child.exitCode !== null) throw new Error(`${label}\n${logs.join('')}`);
+          if (Date.now() >= deadline || child.exitCode !== null) {
+            let viewport = '';
+            if (backendType === 'tmux') {
+              try { viewport = execFileSync('tmux', [...workerTmuxArgs(env), 'capture-pane', '-p',
+                '-t', `=bmx-${sessionId.slice(0, 8)}:0.0`], { env, encoding: 'utf8', timeout: 2_000 }); }
+              catch { viewport = 'private fixture viewport unavailable'; }
+            }
+            throw new Error(`${label}\nfixture started=${existsSync(pidFile)}\n${viewport}\n${logs.join('')}`);
+          }
           await new Promise(r => setTimeout(r, 25));
         }
       };
@@ -140,6 +150,11 @@ if (process.argv[2] === 'app-server') {
         const received = readJsonLines<{ text: string; nativeStarted: boolean; complete: boolean }>(submissions).filter(r => r.text.includes('ordinary-follow-up'));
         expect(received).toHaveLength(1);
         expect(received[0]).toMatchObject({ nativeStarted: true, complete: false });
+        await wait(() => messages.some(m => m.type === 'native_input_consumed' && m.turnId === 'om_followup'),
+          'exact native receipt for the follow-up', 6_000);
+        expect(messages.filter(m => m.type === 'native_input_consumed' && m.turnId === 'om_followup'))
+          .toEqual([expect.objectContaining({ proofKind: 'traex_transcript_user_record',
+            nativeSessionId: nativeId, nativeTurnId: 'native-wake' })]);
         writeFileSync(release, '1');
         await wait(() => messages.some(m => m.type === 'turn_terminal' && m.turnId === 'om_followup' && m.status === 'completed'), 'follow-up terminal attribution');
         expect(messages.filter(m => m.type === 'turn_input_rejected')).toEqual([]);
