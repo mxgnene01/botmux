@@ -22,6 +22,7 @@ import {
   traexHistorySidIsOwned,
   drainTraexRollout,
   findTraexRolloutByPid,
+  findTraexRolloutByResumeArg,
   findTraexRolloutBySessionId,
   traexSessionIdFromRolloutPath,
   readTraexThreadDetails,
@@ -338,7 +339,10 @@ export const traexBridgeSpec: StructuredBridgeSpec = {
   drain: (path, offset, ctx) => drainTraexRollout(path, offset, { adoptMode: ctx.adoptMode }),
   locate: {
     bySessionId: sessionId => findTraexRolloutBySessionId(sessionId),
-    byPid: pid => findTraexRolloutByPid(pid)?.path,
+    // fd probe first (owns its own rollout on older builds / --no-daemon), then
+    // the explicit `resume <uuid>` argv. TRAE 0.216+ hands rollout ownership to
+    // a shared app-server, so an adopted pane's fd table no longer names it.
+    byPid: pid => findTraexRolloutByPid(pid)?.path ?? findTraexRolloutByResumeArg(pid)?.path,
   },
   spawn: { sessionId: 'cli', baseline: 'resume-aware' },
   adopt: {

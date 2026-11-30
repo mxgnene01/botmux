@@ -5,6 +5,7 @@ import { delay } from '../utils/timing.js';
 import {
   TRAEX_EMPTY_COMPOSER_HINTS,
   TRAEX_PROGRESS_PATTERN,
+  TRAEX_WARNING_INDICATOR,
   traexViewportFooterBusy,
 } from '../adapters/cli/traex-footer.js';
 
@@ -35,12 +36,22 @@ function lastMatchingRow(rows: string[], pattern: RegExp): number {
 
 // Match complete native footer rows, never keywords occurring in a draft.
 const nativeStatusRow = /^[ \t]*\S[^│\r\n]* · (?:[^│\r\n]* · )?Context (?:\d+% (?:left|used)|[—–-])(?: · [^\r\n]*)?[ \t]*$/;
-const nativeHintRow = /^[ \t]*(?:(?:[☢▧] )?(?:Full Access|Read Only|Auto Mode|Workspace Edit|Auto|Default)[ \t]+·[ \t]+)?(?:\? for shortcuts|← for agents)(?:[ \t]+·[ \t]+(?:\? for shortcuts|← for agents))*[ \t]*$/;
+// A startup-diagnostics notice (`⚠ N warnings · f2 to view`) is right-aligned on
+// the hint row (or is its own row on a narrow pane). It never owns input, so it
+// must not turn the native empty composer into an apparent draft: the adopt
+// bootstrap writes `/status` from exactly this surface, and the managed-daemon
+// TRAE build always carries at least one such warning.
+const nativeWarningRow = new RegExp(`^[ \\t]*${TRAEX_WARNING_INDICATOR}[ \\t]*$`);
+const nativeHintRow = new RegExp(
+  `^[ \\t]*(?:(?:[☢▧] )?(?:Full Access|Read Only|Auto Mode|Workspace Edit|Auto|Default)[ \\t]+·[ \\t]+)?`
+  + `(?:\\? for shortcuts|← for agents)(?:[ \\t]+·[ \\t]+(?:\\? for shortcuts|← for agents))*`
+  + `(?:[ \\t]+${TRAEX_WARNING_INDICATOR})?[ \\t]*$`,
+);
 const clipboardRow = /^[ \t]*Clipboard contains an image — press ctrl\+v to attach it\.[ \t]*$/;
 function nativeFooterReady(rows: string[]): boolean {
   const footer = rows.filter(row => row.trim());
   return footer.length >= 1 && footer.length <= 3 && nativeStatusRow.test(footer[0]!)
-    && footer.slice(1).every(row => nativeHintRow.test(row));
+    && footer.slice(1).every(row => nativeHintRow.test(row) || nativeWarningRow.test(row));
 }
 
 /** Read the live composer, never a prompt-looking line in scrollback. */

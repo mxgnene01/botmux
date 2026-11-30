@@ -114,6 +114,7 @@ describe('TRAE adopt native-command status-query gate', () => {
       traexBridgePidProbeLastMs: 0,
       currentTraexObservedPid: () => 43212,
       findTraexRolloutByPid: () => undefined,
+      findTraexRolloutByResumeArg: () => undefined,
       noteTraexProcessFileSource: vi.fn(),
       codexBridgeRolloutPath: undefined,
       traexTerminalIdentityNeedsRefresh,
@@ -151,6 +152,7 @@ describe('TRAE adopt native-command status-query gate', () => {
       traexBridgePidProbeLastMs: 0,
       currentTraexObservedPid: () => 43212,
       findTraexRolloutByPid: () => undefined,
+      findTraexRolloutByResumeArg: () => undefined,
       noteTraexProcessFileSource: vi.fn(),
       codexBridgeRolloutPath: undefined,
       traexTerminalIdentityNeedsRefresh,
@@ -201,7 +203,9 @@ describe('TRAE adopted bootstrap failure notification', () => {
       backend: terminal, structuredBridgeIs: () => true, lastInitConfig: { adoptMode: true },
       TRAEX_BRIDGE_PID_PROBE_INTERVAL_MS: 1000, traexBridgePidProbeLastMs: 0,
       currentTraexObservedPid: () => terminal.cliPid, log: vi.fn(),
-      findTraexRolloutByPid: () => undefined, noteTraexProcessFileSource: vi.fn(),
+      findTraexRolloutByPid: () => undefined,
+      findTraexRolloutByResumeArg: () => undefined,
+      noteTraexProcessFileSource: vi.fn(),
       captureAdoptWriteFence: () => fence, adoptWriteFenceIsCurrent: () => current,
       adapterInputHandle: (b: any) => b,
       traexTerminalIdentityNeedsRefresh: () => needsRefresh,
@@ -223,7 +227,7 @@ describe('TRAE adopted bootstrap failure notification', () => {
     expect(h.send).toHaveBeenCalledTimes(1);
     expect(h.send.mock.calls[0][0]).toMatchObject({ type: 'user_notify' });
     expect(h.send.mock.calls[0][0].message).toMatch(/会话/);
-    expect(h.send.mock.calls[0][0].message).toMatch(/(?:结束|完成).*通知/);
+    expect(h.send.mock.calls[0][0].message).toMatch(/发一条消息.*绑定/);
     expect(h.send.mock.calls[0][0].message).toMatch(/重新.*adopt/);
     vi.setSystemTime(12000); h.poll(); await vi.runAllTimersAsync();
     expect(h.send).toHaveBeenCalledTimes(1);

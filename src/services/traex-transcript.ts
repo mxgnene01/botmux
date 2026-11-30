@@ -81,6 +81,7 @@ import { beginJsonlDrain, iterateJsonlLines } from './jsonl-cursor.js';
 import { traeHome, traeSessionsRoot, traeStateDbPath } from './traex-paths.js';
 import { traexHistoryInputMatches, traexSkillInputAliases, stripTraexInputCorrelation } from './traex-skill-input.js';
 import { probeProcessOpenFiles, type ProcessOpenFilesDenial } from '../utils/process-open-files.js';
+import { readProcessCommandLine } from '../utils/process-cmdline.js';
 
 export { splitCodexEventsByCutoff as splitTraexEventsByCutoff };
 export { extractLastCodexTurn as extractLastTraexTurn };
@@ -1885,6 +1886,36 @@ export function findTraexRolloutByPid(
   if (!targets) return undefined;
   const selected = selectTraexRollout(traexRolloutRefs(targets), preferredSessionId);
   return selected ? { path: selected.path, cliSessionId: selected.cliSessionId } : undefined;
+}
+
+/** The session UUID a TRAE argv names with `resume <uuid>`, or undefined.
+ *  Pure so the argument form is testable without a live process. */
+export function parseTraexResumeSessionId(commandLine: string): string | undefined {
+  if (!commandLine) return undefined;
+  const match = /(?:^|\s)resume\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=\s|$)/i.exec(commandLine);
+  return match?.[1]?.toLowerCase();
+}
+
+/** Resolve the rollout a process was explicitly told to resume.
+ *
+ *  TRAE 0.216+ moved rollout ownership to a shared `traex app-server
+ *  --managed-daemon`: an adopted TUI pane no longer holds its own rollout fd,
+ *  so `findTraexRolloutByPid` cannot see it (its fd table belongs to the
+ *  daemon). When the pane was launched as `traex resume <uuid>` the argv still
+ *  names the session deterministically, with no fd probing and no injected
+ *  terminal command. A bare `traex` (fresh or picker-resumed) carries no such
+ *  argument and falls through to the terminal's own /status identity.
+ *
+ *  This is a discovery aid, not an ownership proof: callers must not use it to
+ *  accept a foreign session's submit line (that gate stays fd/writer-lock
+ *  based). */
+export function findTraexRolloutByResumeArg(
+  pid: number,
+): { path: string; cliSessionId: string } | undefined {
+  const cliSessionId = parseTraexResumeSessionId(readProcessCommandLine(pid));
+  if (!cliSessionId) return undefined;
+  const path = findTraexRolloutBySessionId(cliSessionId);
+  return path ? { path, cliSessionId } : undefined;
 }
 
 /** Resolve the user-visible TRAE thread held by a process from its writer lock.

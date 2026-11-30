@@ -53,6 +53,15 @@ export const TRAEX_PROGRESS_PATTERN = new RegExp(
   'i',
 );
 
+/** Startup-diagnostics indicator right-aligned on the native hint row.
+ *  A wide pane shows `⚠ N warning(s) · f2 to view`; narrow panes degrade it to
+ *  `⚠ N · f2` and then bare `⚠ N` (measured thresholds: 52 / 25 / 15 cols).
+ *  It is a notice, not an input owner, so a footer row carrying it is still the
+ *  native composer footer. Below ~25 cols the hint tokens are dropped and the
+ *  indicator becomes the whole row. Shared with the adopt bootstrap's footer
+ *  reader (traex-terminal-session), which must not treat the notice as a draft. */
+export const TRAEX_WARNING_INDICATOR = '⚠[ \\t]+\\d+(?:[ \\t]+warnings?[ \\t]+·[ \\t]+f2[ \\t]+to[ \\t]+view|[ \\t]+·[ \\t]+f2)?';
+
 /** Native empty-composer suggestions from TraeX's string table. */
 export const TRAEX_EMPTY_COMPOSER_HINTS = new Set([
   '',
@@ -301,13 +310,12 @@ export function traexRestoredComposerReady(
   // above an intact composer is covered by the worker's startup-blocker
   // probes and its flush-time re-checks, not by this predicate.
   // Startup diagnostics (e.g. an unparsable SKILL.md) are collected in the
-  // bottom warning indicator, right-aligned on the hint row. A wide pane shows
-  // `⚠ N warning(s) · f2 to view`; narrow panes degrade it to `⚠ N · f2` and
-  // then bare `⚠ N` (measured thresholds: 52 / 25 / 15 cols). It is a notice,
-  // not an input owner, so a hint row carrying any of these shapes is still
-  // the native composer footer. Below ~25 cols the hint tokens themselves are
-  // dropped and the warning indicator becomes the whole footer row.
-  const warningIndicator = '⚠[ \\t]+\\d+(?:[ \\t]+warnings?[ \\t]+·[ \\t]+f2[ \\t]+to[ \\t]+view|[ \\t]+·[ \\t]+f2)?';
+  // bottom warning indicator, right-aligned on the hint row. See
+  // TRAEX_WARNING_INDICATOR for the recorded wide/narrow shapes. It is a
+  // notice, not an input owner, so a hint row carrying any of these shapes is
+  // still the native composer footer. Below ~25 cols the hint tokens themselves
+  // are dropped and the warning indicator becomes the whole footer row.
+  const warningIndicator = TRAEX_WARNING_INDICATOR;
   const warningSuffix = `(?:[ \\t]+${warningIndicator})?`;
   // A large paste collapses into a `[Pasted Content N chars]` chip and the
   // hint row becomes the chip's own key hint (0.214.1 and 0.216.0, recorded:

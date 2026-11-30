@@ -430,6 +430,7 @@ describe('TRAE shared-daemon terminal identity', () => {
       traexBridgePidProbeLastMs: 0, TRAEX_BRIDGE_PID_PROBE_INTERVAL_MS: 5000,
       currentTraexObservedPid: () => 43212, log: vi.fn(), codexBridgeRolloutPath: undefined,
       lastSpawnEffectiveResume: false, findTraexRolloutByPid: () => undefined,
+      findTraexRolloutByResumeArg: () => undefined,
       noteTraexProcessFileSource: vi.fn(), lastInitConfig: { adoptMode: true },
       captureAdoptWriteFence: () => ({ backend: t.pty }), adapterInputHandle: (value: PtyHandle) => value,
       traexTerminalIdentityNeedsRefresh, traexTerminalInputBlocked,
@@ -550,6 +551,42 @@ describe('TRAE shared-daemon terminal identity', () => {
       expect(traexEmptyComposer(idle('latest answer', hint)), hint).toBe(true);
     }
     expect(traexEmptyComposer({ ...idle('latest answer', 'Summarize recent commits'), cursor: { x: 26, y: 1 } })).toBe(false);
+  });
+
+  // Recorded 0.216 managed-daemon footer: status row, hint row, then the
+  // right-aligned startup-diagnostics notice. The notice is not a draft, so it
+  // must not hide the empty composer from the /status bootstrap. A bare `traex`
+  // pane has no rollout fd (the shared app-server owns it), which makes this
+  // footer the ONLY identity source for adopt.
+  const warned = (input = 'Implement {feature}') => ({
+    viewport: 'latest answer\n'
+      + `❯ ${input}\n`
+      + '▀▀▀▀▀\n'
+      + '  GPT-5.6-Terra high · ~/mxg/work · Context 57% left\n'
+      + '  ? for shortcuts\n'
+      + '    ⚠ 2 warnings · f2 to view',
+    cursor: { x: input === 'Implement {feature}' ? 2 : input.length + 2, y: 1 },
+  });
+
+  it('reads a startup warning notice on the hint row as footer, not as a draft', () => {
+    expect(traexEmptyComposer(warned())).toBe(true);
+    // Narrow panes append the notice to the hint row itself.
+    const inline = warned();
+    inline.viewport = inline.viewport.replace('\n  ? for shortcuts\n    ⚠ 2 warnings · f2 to view', '\n  ? for shortcuts    ⚠ 1 warning · f2 to view');
+    expect(traexEmptyComposer(inline)).toBe(true);
+    // The notice never licenses a real draft.
+    expect(traexEmptyComposer({ ...warned('Summarize recent commits'), cursor: { x: 26, y: 1 } })).toBe(false);
+  });
+
+  it('bootstraps and binds the native session from a warned empty composer', async () => {
+    vi.useFakeTimers(); vi.mocked(findTraexRolloutSetByPid).mockReturnValue(new Set());
+    const t = terminal();
+    t.changeState(warned());
+    t.sendText.mockImplementation(text => { t.changeState(warned(text)); });
+    expect(await resolve(refreshTraexTerminalSession(t.pty))).toMatchObject({ kind: 'terminal', sessionId: sid });
+    expect(t.sendText).toHaveBeenCalledExactlyOnceWith('/status');
+    expect(t.sendSpecialKeys.mock.calls).toEqual([['Enter'], ['Escape']]);
+    expect(traexTerminalSessionIsBound(t.pty, sid)).toBe(true);
   });
 
   it('never dismisses a status panel that overlaps any native active-turn label', async () => {

@@ -519,7 +519,7 @@ import { captureTraexPromptCheckpoint, inspectTraexFailedPrompt, withTraexFailed
 import { purgeTraexToolImages, resolveTraexImagePurgeTarget, TRAEX_TOOL_IMAGE_UPLOAD_ERROR_CODE } from './services/traex-tool-image-recovery.js';
 import { traeSessionsRoot } from './services/traex-paths.js';
 import { pinWorkerTraeHome } from './services/traex-paths.js';
-import { drainTraexRollout, traexResumeTargetLeftInDefaultHome, resolveTraexResumeSessionId, findTraexRolloutBySessionId, findTraexRolloutByPid, findTraexRolloutSetByPid, readLatestTraexRuntime, traexHistorySidIsOwned, traexSessionIdFromRolloutPath, traexProcessFileSource, type TraexDrainResult, type TraexRuntimeSnapshot } from './services/traex-transcript.js';
+import { drainTraexRollout, traexResumeTargetLeftInDefaultHome, resolveTraexResumeSessionId, findTraexRolloutBySessionId, findTraexRolloutByPid, findTraexRolloutByResumeArg, findTraexRolloutSetByPid, readLatestTraexRuntime, traexHistorySidIsOwned, traexSessionIdFromRolloutPath, traexProcessFileSource, type TraexDrainResult, type TraexRuntimeSnapshot } from './services/traex-transcript.js';
 import { bridgeCodexUserInput, postCodexAsk } from './services/codex-user-input.js';
 import { TraexQuestionBridge } from './core/traex-question-bridge.js';
 import type { AskQuestion, AskResult } from './core/ask-types.js';
@@ -19723,7 +19723,10 @@ function maybeFollowTraexSessionRotationViaPid(): void {
   if (firstProbe) log(`TRAE bridge first PID probe: wired=${(backend as { cliPid?: number }).cliPid ?? 'none'}, observed=${pid ?? 'none'}, bound=${!!codexBridgeRolloutPath}, resume=${lastSpawnEffectiveResume}`);
   if (!pid) return;
   const currentSid = codexBridgeRolloutPath ? traexSessionIdFromRolloutPath(codexBridgeRolloutPath) : undefined;
-  const observed = findTraexRolloutByPid(pid, currentSid);
+  // fd ownership first (self-owned rollout), then the pane's explicit
+  // `traex resume <uuid>` argv: TRAE 0.216+ keeps rollouts in a shared
+  // app-server, so an adopted pane's own fd table no longer names its session.
+  const observed = findTraexRolloutByPid(pid, currentSid) ?? findTraexRolloutByResumeArg(pid);
   noteTraexProcessFileSource(pid);
   if (!observed) {
     if (lastInitConfig?.adoptMode) {
@@ -19738,7 +19741,7 @@ function maybeFollowTraexSessionRotationViaPid(): void {
         const notices = traexBootstrapFailureNotices ??= new WeakMap<PtyHandle, number>();
         if (notices.get(terminal) === pid) return;
         notices.set(terminal, pid);
-        send({ type: 'user_notify', message: '接管已连接，但未能确认当前 TRAE 会话，终端任务的完成通知暂时无法同步到飞书。请先清空终端中残留的 /status（如有），再断开并重新 /adopt；无需重启 TRAE' });
+        send({ type: 'user_notify', message: '接管已连接，但未能自动确认当前 TRAE 会话（0.216+ 的 rollout 由后台 app-server 持有，终端进程不再直接暴露它）。直接在这个话题里发一条消息即可自动绑定并恢复同步；也可以断开后重新 /adopt。无需重启 TRAE' });
       };
       if (!traexTerminalIdentityNeedsRefresh(terminal)) {
         notifyBootstrapFailure();
