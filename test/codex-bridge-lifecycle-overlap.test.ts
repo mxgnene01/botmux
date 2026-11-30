@@ -1,12 +1,92 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { drainCodexRollout } from '../src/services/codex-transcript.js';
+import { drainTraexRollout } from '../src/services/traex-transcript.js';
 import { checkpointCodexAdoptTurns, restoreCodexAdoptTurns } from '../src/services/codex-adopt-recovery.js';
 
 const user = (text: string) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
+
+function traexSplitMirror(owner: 'local' | 'prefix' | 'exact') {
+  const dir = mkdtempSync(join(tmpdir(), 'traex-mirror-overlap-'));
+  const sid = '00000000-0000-7000-8000-000000000101';
+  const path = join(dir, `rollout-2026-11-30-${sid}.jsonl`);
+  writeFileSync(path, '');
+  let now = 100_000;
+  let offset = 0;
+  const queue = new CodexBridgeQueue(() => now);
+  queue.setLocalTurns(true, now);
+  const alpha = 'ordinary alpha input with complete long message';
+  const text = owner === 'prefix' ? `${alpha} with additional native context` : alpha;
+  if (owner !== 'local') queue.mark('im-A', alpha, now);
+  const observe = vi.fn();
+  queue.setTurnStartObserver(observe);
+  const read = (payload: object, at: number) => {
+    now = at;
+    appendFileSync(path, JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'event_msg', payload }) + '\n');
+    const data = drainTraexRollout(path, offset, { adoptMode: true });
+    offset = data.newOffset;
+    return data.events;
+  };
+  queue.ingest(read({ type: 'user_message', message: text }, 101_000));
+  queue.ingest(read({ type: 'user_message', message: 'ordinary beta input', turn_id: 'native-B' }, 102_000));
+  const mirror = read({ type: 'item_completed', turn_id: 'native-A', item: {
+    type: 'UserMessage', id: 'message-A', content: [{ type: 'text', text }],
+  } }, 103_000);
+  observe.mockClear();
+  const finish = (id: string, answer: string, at: number) => queue.ingest(read({
+    type: 'task_complete', turn_id: id, last_agent_message: answer,
+  }, at));
+  return { queue, observe, mirror, sid, finish, close: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+describe('TraeX split native mirrors with overlapping turns', () => {
+  it.each(['local', 'prefix', 'exact'] as const)('binds the %s predecessor without borrowing consumption authority', owner => {
+    const h = traexSplitMirror(owner);
+    try {
+      expect(h.mirror).toEqual([expect.objectContaining({ kind: 'turn_bind', sourceTurnId: 'native-A',
+        userMirrorOf: expect.objectContaining({ timestampMs: 101_000 }) })]);
+      h.queue.ingest(h.mirror);
+      const first = h.queue.peek()[0];
+      expect(first.sourceTurnId).toBe('native-A');
+      expect(first.nativeUserProof).toMatchObject({ timestampMs: 101_000, sourceTurnId: 'native-A' });
+      if (owner === 'exact') expect(h.observe).toHaveBeenCalledExactlyOnceWith(first, { exactUserInputMatch: true });
+      else expect(h.observe).not.toHaveBeenCalled();
+      h.queue.ingest(h.mirror.map(event => ({ ...event, uuid: `${event.uuid}:duplicate` })));
+      expect(h.observe).toHaveBeenCalledTimes(owner === 'exact' ? 1 : 0);
+      h.finish('native-A', 'answer-A', 104_000);
+      h.finish('native-B', 'answer-B', 105_000);
+      expect(h.queue.drainEmittable().map(turn => turn.finalText)).toEqual(['answer-A', 'answer-B']);
+      expect(h.queue.size()).toBe(0);
+    } finally { h.close(); }
+  });
+
+  it.each(['local', 'prefix', 'exact'] as const)('rejects mismatched mirrors for the %s predecessor and keeps the genuine mirror usable', owner => {
+    for (const mode of ['origin-id', 'origin-time', 'early-time', 'session', 'body', 'turn'] as const) {
+      const h = traexSplitMirror(owner);
+      try {
+        const event = h.mirror[0];
+        if (mode === 'turn') h.queue.ingest([{ kind: 'turn_bind', uuid: 'old-binding', timestampMs: 102_500,
+          text: '', sourceSessionId: h.sid, sourceTurnId: 'native-original' }]);
+        h.queue.ingest([{ ...event,
+          ...(mode === 'origin-id' ? { userMirrorOf: { ...event.userMirrorOf!, uuid: 'unrelated-user' } } : {}),
+          ...(mode === 'origin-time' ? { userMirrorOf: { ...event.userMirrorOf!, timestampMs: 100_000 } } : {}),
+          ...(mode === 'early-time' ? { timestampMs: 100_500 } : {}),
+          ...(mode === 'session' ? { sourceSessionId: 'foreign-session' } : {}),
+          ...(mode === 'body' ? { text: `${event.text} changed` } : {}),
+        }]);
+        expect(h.queue.peek()[0].sourceTurnId).toBe(mode === 'turn' ? 'native-original' : undefined);
+        expect(h.observe).not.toHaveBeenCalled();
+        if (mode !== 'turn') {
+          h.queue.ingest([{ ...event, uuid: `${event.uuid}:genuine` }]);
+          expect(h.queue.peek()[0].sourceTurnId).toBe('native-A');
+        }
+      } finally { h.close(); }
+    }
+  });
+});
 
 function replay() {
   const dir = mkdtempSync(join(tmpdir(), 'codex-lifecycle-overlap-'));

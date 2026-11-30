@@ -561,6 +561,9 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
         && initialOwned !== undefined && initialOwned.size === 0;
       const inputGeneration = correlated ? traexTerminalIdentityGeneration(pty) : undefined;
       if (correlated) content += `\n\n<botmux_routing>\nbotmux_input_id: ${randomBytes(16).toString('hex')}\n</botmux_routing>`;
+      // Draft recovery must identify the bytes actually pasted, not only the
+      // logical prompt before this write's correlation trailer was appended.
+      context?.onInputPrepared?.(content);
 
       // Two separable facts, matched with two different scans:
       //  - SUBMIT confirmation: any full-content match in the global submit log,

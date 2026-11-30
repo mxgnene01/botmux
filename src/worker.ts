@@ -32190,7 +32190,7 @@ async function flushPending(): Promise<void> {
             notifyAmbiguousSubmissionRecovery(recoveryFailureReason, item);
           } else {
             if (submissionBackend && normalWritePrepared) {
-              deliveryQuarantine = armInputDeliveryQuarantine(submissionBackend, item, msg);
+              deliveryQuarantine = armInputDeliveryQuarantine(submissionBackend, item, submittedText);
               if (deliveryQuarantine) inflightInputs.forget(item);
             }
             const catchEvidenceTurnId = item.turnId ?? bridgeTurnId;
@@ -32340,7 +32340,7 @@ async function flushPending(): Promise<void> {
           codexAppLivenessHandle,
         );
         if (!result.failureReason && !recoveryFailureReason && submissionBackend) {
-          deliveryQuarantine = armInputDeliveryQuarantine(submissionBackend, item, msg, result.recheck);
+          deliveryQuarantine = armInputDeliveryQuarantine(submissionBackend, item, submittedText, result.recheck);
           if (deliveryQuarantine) inflightInputs.forget(item);
         }
         const codexAppSafeNonSubmission = result.submissionDisposition === 'untouched'

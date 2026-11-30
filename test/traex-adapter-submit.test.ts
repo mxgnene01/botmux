@@ -151,6 +151,22 @@ function ptyForeignNowOwnedLater(
 }
 
 describe.sequential('TRAE adapter submit verification (history.jsonl)', () => {
+  it.each([false, true])('reports the literal paste before writing when input correlation is %s', async correlated => {
+    const pty = ptyThatCommits(SID_1, correlated ? process.pid : undefined);
+    const prepared = vi.fn();
+    const result = await createTraexAdapter().writeInput(pty, 'complete user input', {
+      onInputPrepared: prepared,
+      ...(correlated ? { correlateTranscript: true as const } : {}),
+    });
+    expect(result.submitted).toBe(true);
+    expect(pty.pasteText).toHaveBeenCalledOnce();
+    const pasted = pty.pasteText.mock.calls[0][0];
+    expect(prepared).toHaveBeenCalledExactlyOnceWith(pasted);
+    expect(prepared.mock.invocationCallOrder[0]).toBeLessThan(pty.pasteText.mock.invocationCallOrder[0]);
+    if (correlated) expect(pasted).toMatch(/botmux_input_id: [0-9a-f]{32}/);
+    else expect(pasted).toBe('complete user input');
+  });
+
   it('binds an adopted shared-daemon input from its unique receipt while rejecting a sibling with the same user text', async () => {
     const pty = ptyThatCommits(SID_1, process.pid);
     const send = pty.sendSpecialKeys.getMockImplementation()!;

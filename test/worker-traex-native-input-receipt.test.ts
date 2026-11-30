@@ -6,6 +6,7 @@ import { InflightInputTracker } from '../src/core/inflight-input-tracker.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
+import { traexComposerHoldsInput } from '../src/adapters/cli/traex-footer.js';
 import { traexTerminalSessionIsBound } from '../src/services/traex-terminal-session.js';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { drainTraexRollout } from '../src/services/traex-transcript.js';
@@ -62,6 +63,57 @@ function scenario(cliId = 'traex') {
 }
 
 describe('TraeX native input acceptance', () => {
+  it.each(['deferred', 'throw'] as const)('retains the literal prepared draft after a %s submission', async mode => {
+    const root = mkdtempSync(join(tmpdir(), 'traex-prepared-draft-'));
+    const previousHome = process.env.TRAE_HOME;
+    const previousScale = process.env.BOTMUX_TIME_SCALE;
+    const h = workerSubmitHarness();
+    try {
+      process.env.TRAE_HOME = root;
+      process.env.BOTMUX_TIME_SCALE = '0.001';
+      mkdirSync(join(root, 'cli'), { recursive: true });
+      const original = 'check version';
+      h.scope.pendingMessages.splice(0, 1, { content: original, turnId: 'om_draft' });
+      let pasted = '';
+      const terminal = { cliPid: process.pid, write: vi.fn(),
+        pasteText: vi.fn((text: string) => { pasted = text; }), sendSpecialKeys: vi.fn() };
+      h.scope.backend = terminal;
+      const adapter = createTraexAdapter();
+      h.scope.cliAdapter = { reliableTurnTerminal: true, quarantineUnconfirmedSubmits: true,
+        writeInput: mode === 'deferred' ? adapter.writeInput : vi.fn(async (_pty, text, context) => {
+          pasted = `${text}\n\n<botmux_routing>\nbotmux_input_id: ${'a'.repeat(32)}\n</botmux_routing>`;
+          context?.onInputPrepared?.(pasted);
+          throw new Error('transport failed after preparation');
+        }) };
+      h.scope.traexQuestionSubmitGuard = () => ({ current: () => true, blocked: async () => undefined,
+        maxWaitMs: 100, pollMs: 1 });
+      h.scope.inputDeliveryQuarantine = null;
+      h.scope.structuredTurnsWithSubmitNotice = new Set();
+      h.scope.postTerminalInputIsBlocked = () => false;
+      h.scope.createQueuedActivationReceiptObserver = () => ({ watch: () => undefined, clear: () => undefined });
+      h.scope.armInputDeliveryQuarantine = vi.fn(loadWorkerFunction('armInputDeliveryQuarantine', h.scope));
+      h.scope.currentInputDeliveryQuarantine = () => h.scope.inputDeliveryQuarantine;
+      // No notification timer is needed to prove the exact bytes reaching its
+      // production draft guard. Full one-shot recovery runs in the worker integration test.
+      h.scope.scheduleSubmitFailureNotify = vi.fn();
+      await h.flush();
+      expect(pasted).toMatch(/botmux_input_id: [0-9a-f]{32}/);
+      expect(h.scope.inputDeliveryQuarantine.draftContent).toBe(pasted);
+      const screen = `──────────────────────────────────────────\n❯ [Pasted Content ${Array.from(pasted).length} chars]\n  GPT-6-Astra xhigh · Context 99% left\n  ? for shortcuts\n`;
+      expect(traexComposerHoldsInput(screen, h.scope.inputDeliveryQuarantine.draftContent)).toBe(true);
+      expect(traexComposerHoldsInput(screen, original)).toBe(false);
+      expect(traexComposerHoldsInput(screen, `${pasted} unrelated`)).toBe(false);
+      expect(h.scope.send.mock.calls.map(([message]: any[]) => message.type)).not.toContain('native_input_consumed');
+    } finally {
+      h.scope.inputDeliveryQuarantine?.cancelReceipt?.();
+      h.submitFailureChains.clear();
+      h.queuedActivationReceipts.clear();
+      if (previousHome === undefined) delete process.env.TRAE_HOME; else process.env.TRAE_HOME = previousHome;
+      if (previousScale === undefined) delete process.env.BOTMUX_TIME_SCALE; else process.env.BOTMUX_TIME_SCALE = previousScale;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.each(['together', 'split'])('accepts a complete native user mirror read %s exactly once', async mode => {
     vi.useFakeTimers();
     vi.setSystemTime(100_000);

@@ -60,6 +60,8 @@ jobs:
             test/traex-adopt-rotation.test.ts
             test/traex-transcript.test.ts
             test/codex-terminal-session.test.ts
+            test/codex-bridge-queue.test.ts
+            test/codex-bridge-lifecycle-overlap.test.ts
             test/session-discovery.test.ts
             test/traex-auto-model-idle-admission.test.ts
             test/submit-provisional-attribution.test.ts
@@ -77,6 +79,10 @@ jobs:
           shopt -s nullglob
           files+=(test/traex-native-resume*.test.ts)
           perl -e 'alarm shift; exec @ARGV' 300 bun run test -- --project unit "${files[@]}"
+      - name: 验证停留草稿恢复和后续消息投递
+        shell: bash
+        run: |
+          perl -e 'alarm shift; exec @ARGV' 300 bun run test -- --project unit --maxWorkers 2 test/traex-input-delivery-evidence.integration.test.ts
       - name: 验证 Bun 运行时的关键控制
         shell: bash
         run: |

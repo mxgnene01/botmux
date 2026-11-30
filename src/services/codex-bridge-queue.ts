@@ -1401,12 +1401,12 @@ export class CodexBridgeQueue {
       if (ev.userMirrorOf) {
         if (!ev.userMirrorOf.uuid || !Number.isFinite(ev.userMirrorOf.timestampMs)
           || !Number.isFinite(ev.timestampMs)) return;
-        // A lifecycle-only bind cannot strengthen user evidence. Match the
-        // actual earlier user record and the mirror's entire input before
-        // adding a native id; never borrow an old mirror's id for a fresh user.
+        // Route the mirror to its actual earlier user record, including local
+        // and prefix-attributed turns. Routing is not an IM consumption proof:
+        // only an already exact input may notify the stronger observer below.
         const mirrorOf = ev.userMirrorOf;
         const target = this.queue.find(turn => turn.started && turn.finalText === undefined
-          && turn.exactUserInputMatch === true && turn.provisionalTaskStartedAtMs === undefined
+          && turn.provisionalTaskStartedAtMs === undefined
           && turn.nativeUserProof?.uuid === mirrorOf.uuid
           && turn.nativeUserProof.timestampMs === mirrorOf.timestampMs);
         const proof = target?.nativeUserProof;
@@ -1415,7 +1415,6 @@ export class CodexBridgeQueue {
           || (target.sourceTurnId && target.sourceTurnId !== ev.sourceTurnId)
           || (proof.sourceTurnId && proof.sourceTurnId !== ev.sourceTurnId)
           || ev.timestampMs < proof.timestampMs
-          || !this.exactlyMatchesUserInput(target, ev)
           || proof.hash !== createHash('sha256').update(ev.text).digest('hex')) return;
         target.sourceTurnId = ev.sourceTurnId;
         if (ev.sourceMessageId) target.sourceMessageId = ev.sourceMessageId;
@@ -1424,7 +1423,10 @@ export class CodexBridgeQueue {
           // Keep the first user's timestamp: the mirror cannot wash away its
           // write boundary. The mirror's own timestamp was checked above.
           target.nativeUserProof = { ...proof, sourceTurnId: ev.sourceTurnId };
-          try { this.turnStartObserver?.(target, { exactUserInputMatch: true }); } catch { /* observer only */ }
+          if (target.exactUserInputMatch === true && !target.isLocal && !target.restoredFromJournal
+            && this.exactlyMatchesUserInput(target, ev)) {
+            try { this.turnStartObserver?.(target, { exactUserInputMatch: true }); } catch { /* observer only */ }
+          }
         }
         return;
       }
@@ -1766,6 +1768,10 @@ export class CodexBridgeQueue {
           sourceSessionId: ev.sourceSessionId,
           sourceTurnId: ev.sourceTurnId,
           sourceMessageId: ev.sourceMessageId,
+          // Keep routing provenance even though a local user cannot acknowledge
+          // any IM input. A later complete mirror may supply its native id.
+          nativeUserProof: { uuid: ev.uuid, hash: createHash('sha256').update(ev.text).digest('hex'),
+            timestampMs: ev.timestampMs, ...(ev.sourceTurnId ? { sourceTurnId: ev.sourceTurnId } : {}) },
         };
         const insertAt = this.queue.findIndex(t => !t.started);
         if (insertAt === -1) this.queue.push(localTurn);

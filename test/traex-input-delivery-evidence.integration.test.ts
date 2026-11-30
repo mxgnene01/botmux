@@ -186,7 +186,8 @@ setInterval(() => {
           await wait(() => messages.some(m => m.type === 'turn_terminal'
             && m.turnId === 'om_follow_two' && m.status === 'completed'), 'successors completed');
           expect(received()[0]!.text.startsWith('check version')).toBe(true);
-          expect(received().slice(1).map(row => row.text)).toEqual(['diagnose one', 'diagnose two']);
+          expect(received().slice(1).map(row => normaliseTraexInputNewlines(stripTraexInputCorrelation(row.text))))
+            .toEqual(['diagnose one', 'diagnose two']);
           expect(messages.filter(m => m.type === 'user_notify' && m.kind === 'input_not_submitted'))
             .toHaveLength(mode === 'parked-manual' ? 1 : 0);
           expect(logs.join('')).toContain('Released input-delivery quarantine');
