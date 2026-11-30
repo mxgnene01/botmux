@@ -6,7 +6,7 @@ import { WorkerSessionEventScope, type RuntimeEventBinding, type CapturedSession
 import { admitSessionCommand } from './services/session-command-gateway.js';
 import { contractTerminalStatus, executionObserverSupported, sameExecution, sameRuntime, TRAEX_CONTINUATION_BACKENDS, type RuntimeIdentity, type ExecutionRef,
   type RuntimeExecutionContinuation, type RuntimeExecutionContinuationFailure } from './services/session-contract.js';
-import { RestoredObserverGrantWait } from './services/restored-observer-grant-wait.js';
+import { RestoredObserverGrantWait, RestoredObserverTurnBuffer } from './services/restored-observer-grant-wait.js';
 import {
   awaitRuntimeReservation,
   RUNTIME_RESERVATION_DEADLINE_MS,
@@ -13994,6 +13994,8 @@ function applyInitFinalOutputBackpressure(cfg: Extract<DaemonToWorker, { type: '
 }
 
 function initializeFinalOutputHandoff(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
+  restoredObserverTurnBuffer = cfg.larkAppId && process.env.SESSION_DATA_DIR
+    ? new RestoredObserverTurnBuffer(process.env.SESSION_DATA_DIR, cfg.larkAppId, cfg.sessionId) : undefined;
   workerFinalOutputHandoff?.stop();
   workerFinalOutputHandoff = undefined;
   universalOutputHandoff?.stop();
@@ -21032,9 +21034,27 @@ function drainReliableTerminalBeforeInterrupt(): void {
 
 /** Restored structured turns waiting for the host's historical observer grant. */
 const restoredObserverGrantWait = new RestoredObserverGrantWait();
+let restoredObserverTurnBuffer: RestoredObserverTurnBuffer | undefined;
 
 function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
-  let ready = settledQuotaTurns ?? codexBridgeQueue.drainEmittable().filter(turn => !recoverTraexQuotaTurn(turn));
+  const buffer = typeof restoredObserverTurnBuffer !== 'undefined' ? restoredObserverTurnBuffer : undefined;
+  const retained: CodexPendingTurn[] = [];
+  if (buffer && workerSessionEventScope) {
+    const scope = workerSessionEventScope;
+    for (const entry of buffer.pending()) {
+      const execution = scope.executionForTurn(entry.turn.turnId, entry.turn.dispatchAttempt);
+      if (!sameExecution(execution, entry.execution)) continue;
+      if (scope.provesExecutionEvent(entry.turn.turnId, entry.turn.dispatchAttempt)) retained.push(entry.turn);
+      else if (scope.isExecutionSettled(entry.turn.turnId, entry.turn.dispatchAttempt)) buffer.remove(entry.execution);
+    }
+  }
+  const drained = settledQuotaTurns ?? codexBridgeQueue.drainEmittable().filter(turn => !recoverTraexQuotaTurn(turn));
+  // A failed publish may have restored a buffered turn to the FIFO as well.
+  const seen = new Set<string>();
+  let ready = [...retained, ...drained].filter(turn => {
+    const key = JSON.stringify([turn.turnId, turn.dispatchAttempt ?? null]);
+    if (seen.has(key)) return false; seen.add(key); return true;
+  });
   if (workerSessionEventScope) {
     const scope = workerSessionEventScope;
     // A stale journal can contain an already-settled predecessor that cannot
@@ -21044,8 +21064,9 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
       || !scope.isExecutionSettled(turn.turnId, turn.dispatchAttempt));
     // Restored transcript terminals can precede the host's observer grant.
     // Keep them queued only while that grant can still arrive; the FIFO queue
-    // holds every successor behind them. Afterwards an ungranted turn returns
-    // to ordinary admission, which refuses its cross-runtime terminal.
+    // holds every successor behind them. Afterwards retain admitted completed
+    // results outside the FIFO: a later native ID or control recovery may grant
+    // them, but their successors must not remain busy while waiting for proof.
     const unproven = ready.filter(turn => !scope.provesExecutionEvent(turn.turnId, turn.dispatchAttempt));
     if (unproven.length > 0) {
       if (restoredObserverGrantWait.hold(scope.currentBinding()?.bindingId,
@@ -21053,7 +21074,18 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
         codexBridgeQueue.restoreDrained(ready);
         return;
       }
-      log(`Restored structured turn(s) ${unproven.map(turn => turn.turnId.substring(0, 8)).join(',')} have no observer grant; returning them to ordinary admission`);
+      if (buffer && executionObserverSupported(lastInitConfig?.cliId, effectiveBackendType)) {
+        const parked = new Set<CodexPendingTurn>();
+        try {
+          for (const turn of unproven) {
+            const execution = scope.executionForTurn(turn.turnId, turn.dispatchAttempt);
+            if (!execution || scope.isExecutionSettled(turn.turnId, turn.dispatchAttempt)) continue;
+            buffer.retain(execution, turn); parked.add(turn);
+          }
+        } catch (error) { codexBridgeQueue.restoreDrained(ready); throw error; }
+        ready = ready.filter(turn => !parked.has(turn));
+        checkpointCodexAdoptRecovery(); checkpointStructuredBridgeRecovery();
+      }
     }
   }
   if (!universalOutputHandoff) { checkpointCodexAdoptRecovery(); checkpointStructuredBridgeRecovery(); }
@@ -21286,6 +21318,10 @@ function emitReadyCodexTurns(settledQuotaTurns?: CodexPendingTurn[]): void {
     );
   }
   retireStructuredTurnAttribution(ready.flatMap(turn => [...(turn.supersededTurns ?? []), turn]));
+  if (buffer && workerSessionEventScope) for (const turn of ready) {
+    const execution = workerSessionEventScope.executionForTurn(turn.turnId, turn.dispatchAttempt);
+    if (execution) buffer.remove(execution);
+  }
 }
 
 function stopCodexBridge(): void {
@@ -46273,10 +46309,15 @@ function send(msg: WorkerToDaemon, origin?: CapturedSessionOrigin): void {
       ? { ...msg, antigravityQuotaCursor: antigravityQuotaState.exportCursor() }
       : msg;
   const payload = sessionEventMetadata(workerIpcPayload(outboundMsg), origin);
+  const historicalObserverFinal = payload.type === 'final_output' && workerSessionEventScope
+    && executionObserverSupported(lastInitConfig?.cliId, effectiveBackendType)
+    && payload.sessionContract?.scope.runtime && workerSessionEventScope.currentBinding()?.runtime
+    && !sameRuntime(payload.sessionContract.scope.runtime, workerSessionEventScope.currentBinding()?.runtime)
+    && workerSessionEventScope.provesExecutionEvent(payload.turnId, payload.dispatchAttempt);
   if (payload.type === 'final_output' && universalOutputHandoff
-    && (lastInitConfig?.finalOutputHandoff?.frozenImOnly
+    && (historicalObserverFinal || (lastInitConfig?.finalOutputHandoff?.frozenImOnly
       ? frozenImReplyTurn(payload.turnId)
-      : lastInitConfig?.finalOutputHandoff?.admitNew === true)) universalOutputHandoff.publish(payload);
+      : lastInitConfig?.finalOutputHandoff?.admitNew === true))) universalOutputHandoff.publish(payload);
   else process.send?.(payload);
   if (isWorkflowWorker() && payload.type === 'final_output') workflowFinalOutputSent = true;
 }

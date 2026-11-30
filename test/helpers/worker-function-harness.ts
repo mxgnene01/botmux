@@ -50,7 +50,8 @@ import {
 } from '../../src/services/antigravity-transcript.js';
 import { minimaxCompactQueueSuppressesPromptReady } from '../../src/core/inject-queue-policy.js';
 import { clearStatuslineSnapshot } from '../../src/services/statusline-snapshot.js';
-import { contractTerminalStatus, executionObserverSupported } from '../../src/services/session-contract.js';
+import { RestoredObserverTurnBuffer } from '../../src/services/restored-observer-grant-wait.js';
+import { contractTerminalStatus, executionObserverSupported, sameExecution, sameRuntime } from '../../src/services/session-contract.js';
 import * as runtimeReservation from '../../src/services/runtime-reservation.js';
 import { isRemoteBackendType } from '../../src/core/persistent-backend.js';
 import { traexQuestionFlowVisible } from '../../src/utils/traex-question-page.js';
@@ -432,6 +433,9 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'config') return { terminalEffortWriteback: false };
     if (key === 'contractTerminalStatus') return contractTerminalStatus;
     if (key === 'executionObserverSupported') return executionObserverSupported;
+    if (key === 'sameExecution') return sameExecution;
+    if (key === 'sameRuntime') return sameRuntime;
+    if (key === 'RestoredObserverTurnBuffer') return RestoredObserverTurnBuffer;
     if (key === 'isNativeReasoningEffort') return isNativeReasoningEffort;
     if (key === 'readNativeReasoningFooter') return readNativeReasoningFooter;
     if (key === 'readGrokRuntimeObservation') return readGrokRuntimeObservation;

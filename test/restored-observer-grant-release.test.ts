@@ -98,8 +98,9 @@ function restoredReplacement(shape: Shape) {
 
 describe('restored predecessor turns never hold their successors indefinitely', () => {
   // hc keeps the Codex terminal across a worker restart exactly as tmux keeps the pane.
-  it.each(['tmux', 'hc'])('waits for the grant on Codex %s and then settles both exact attempts', async backend => {
-    const h = restoredReplacement({ cli: 'codex', backend });
+  it.each(['codex', 'traex'].flatMap(cli => ['tmux', 'hc'].map(backend => ({ cli, backend }))))(
+    'waits for the grant on $cli $backend and then settles both exact attempts', async shape => {
+    const h = restoredReplacement(shape);
     await h.drain();
     expect(h.sent).toEqual([]);
     await h.enrich();
@@ -110,7 +111,8 @@ describe('restored predecessor turns never hold their successors indefinitely', 
 
   it.each([
     { cli: 'antigravity', backend: 'tmux' },
-    { cli: 'traex', backend: 'tmux' },
+    { cli: 'traex', backend: 'pty' },
+    { cli: 'traex', backend: 'herdr' },
     { cli: 'codex', backend: 'herdr' },
   ])('does not wait where the host never grants observers ($cli on $backend)', async shape => {
     const h = restoredReplacement(shape);
@@ -123,7 +125,7 @@ describe('restored predecessor turns never hold their successors indefinitely', 
   it.each([
     { name: 'the host never saw the old worker exit', shape: { cli: 'codex', backend: 'tmux', workerLost: false }, predecessor: 'accepted' },
     { name: 'a control operation blocks the grant', shape: { cli: 'codex', backend: 'tmux', operation: true }, predecessor: 'reconciling' },
-  ])('releases successors once the host decided without a grant: $name', async ({ shape, predecessor }) => {
+  ].flatMap(value => ['codex', 'traex'].map(cli => ({ ...value, shape: { ...value.shape, cli } }))))('releases successors once the host decided without a grant: $name ($shape.cli)', async ({ shape, predecessor }) => {
     const h = restoredReplacement(shape);
     await h.drain();
     expect(h.sent).toEqual([]);
@@ -132,9 +134,9 @@ describe('restored predecessor turns never hold their successors indefinitely', 
     expect(h.phase(h.predecessor)).toBe(predecessor);
   });
 
-  it('releases successors after the bounded wait when no native identity is ever bound', async () => {
+  it.each(['codex', 'traex'])('releases successors after the bounded wait when no native identity is ever bound on %s', async cli => {
     vi.useFakeTimers();
-    const h = restoredReplacement({ cli: 'codex', backend: 'tmux' });
+    const h = restoredReplacement({ cli, backend: 'tmux' });
     await h.drain();
     await vi.advanceTimersByTimeAsync(RESTORED_OBSERVER_GRANT_WAIT_MS - 1); await h.settle();
     expect(h.sent).toEqual([]);

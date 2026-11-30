@@ -5,12 +5,12 @@ export const SESSION_EVENT_PROTOCOL_VERSION = 2 as const;
  * independent of executor admission; it cannot disable the state authority. */
 export function sessionContractsEnabled(): boolean { return true; }
 /** The host computes historical execution observer grants only for a persistent
- * Codex CLI whose pane outlives its worker: tmux, and hc (a core-held terminal
+ * Codex or TRAE CLI whose pane outlives its worker: tmux, and hc (a core-held terminal
  * the next worker reattaches to, proven by the same process_start identity).
  * The worker may wait for such a grant only under the same predicate; every
  * other CLI/backend keeps the ordinary admission path. */
 export function executionObserverSupported(cliId: unknown, backend: unknown): boolean {
-  return cliId === 'codex' && (backend === 'tmux' || backend === 'hc');
+  return (cliId === 'codex' || cliId === 'traex') && (backend === 'tmux' || backend === 'hc');
 }
 export function contractTerminalStatus(status: unknown, errorCode: unknown): 'succeeded' | 'failed' | 'cancelled' | 'reconciling' {
   if (typeof errorCode === 'string' && (errorCode === 'rpc_turn_aborted'

@@ -16,7 +16,7 @@ vi.mock('../src/config.js', () => ({ config: { session: { get dataDir() { return
 vi.mock('../src/utils/logger.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() } }));
 const cleanup: Array<() => void> = [];
 afterEach(() => { vi.useRealTimers(); for (const fn of cleanup.splice(0).reverse()) fn(); });
-function fixture(options: { native?: string; ledgerState?: string; ledgerAttempt?: number; cli?: string } = {}) {
+function fixture(options: { native?: string; ledgerState?: string; ledgerAttempt?: number; cli?: string; backend?: string; identity?: Record<string, unknown> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'observer-probe-')); cfg.dir = dir;
   cleanup.push(() => rmSync(dir, { force: true, recursive: true }));
   const appId = 'cli_observer_probe'; realSessions.init(appId);
@@ -27,7 +27,7 @@ function fixture(options: { native?: string; ledgerState?: string; ledgerAttempt
   const ds: any = { larkAppId: appId, chatId: 'oc_probe', session, cliReadyGeneration: 0 };
   const controller = new SessionController(ds, store); const oldWorker = controller.bindWorker(1).worker;
   const old = controller.reserveBinding('historical', oldWorker);
-  const identity: any = { backend: 'tmux', proof: 'process_start', physicalId: '111:start111', nativeSessionId: 'native-original' };
+  const identity: any = { backend: options.backend ?? 'tmux', proof: 'process_start', physicalId: '111:start111', nativeSessionId: 'native-original' };
   controller.bindRuntime('historical', oldWorker, identity);
   const historical = controller.admitInput('turn-old', 1); store.bindQueuedExecution(ref, historical, old);
   store.apply(ref, { type: 'execution_phase', runtime: old, execution: historical, phase: 'submitting' });
@@ -44,7 +44,7 @@ function fixture(options: { native?: string; ledgerState?: string; ledgerAttempt
     dispatchAttempt: options.ledgerAttempt ?? historical.dispatchAttempt, state: options.ledgerState ?? 'prepared', content: 'old prompt' }];
   realSessions.updateSession(session);
   const pending: Promise<void>[] = []; const assignments: any[] = [];
-  const workerEnv: any = { workerSessionEventScope: scope, codexBridgeDrainAndMaybeEmit: vi.fn() };
+  const workerEnv: any = { workerSessionEventScope: scope, restoredObserverGrantWait: { decide: () => false }, codexBridgeDrainAndMaybeEmit: vi.fn() };
   const assign = loadWorkerMessageHandler('runtime_contract_assigned', workerEnv);
   const ipcWorker: any = { send: (message: any) => { assignments.push(message); if (message.type === 'runtime_contract_assigned') pending.push(assign(message)); } }; ds.worker = ipcWorker;
   const hostEnv: any = { sessionController: controller, contractWorker: worker, ds, worker: ipcWorker,
@@ -53,7 +53,7 @@ function fixture(options: { native?: string; ledgerState?: string; ledgerAttempt
   const stamp = loadWorkerFunction<any>('sessionEventMetadata', workerEnv);
   const enrich = async () => {
     const message = scope.run(binding, () => stamp({ type: 'runtime_binding', bindingId: binding.bindingId,
-      identity: { ...identity, nativeSessionId: options.native ?? identity.nativeSessionId } }));
+      identity: { ...identity, nativeSessionId: options.native ?? identity.nativeSessionId, ...options.identity } }));
     await host(message); while (pending.length) await Promise.all(pending.splice(0));
   };
   let sequence = 100;
@@ -129,9 +129,9 @@ describe('historical execution observation across occupied bare runtime', () => 
   });
 });
 
-describe('observer durable commit failure boundaries', () => {
+describe.each(['codex-app', 'traex'])('observer durable commit failure boundaries on %s', cli => {
   it('rolls back the observer grant when the compatible Session row cannot persist, then retries idempotently', async () => {
-    vi.useFakeTimers(); const h = fixture(); const before = h.store.read(h.ref)!.revision;
+    vi.useFakeTimers(); const h = fixture({ cli }); const before = h.store.read(h.ref)!.revision;
     const db = openDatabaseSyncOrThrow(join(h.dir, 'session-stores', h.ref.appId, 'sessions.db'));
     try {
       db.exec(`CREATE TRIGGER fail_observer_projection BEFORE UPDATE ON sessions
@@ -152,11 +152,58 @@ describe('observer durable commit failure boundaries', () => {
     } finally { db.close(); }
   });
   it('refuses a restored execution reference whose runtime epoch is inconsistent with its source entity', async () => {
-    const h = fixture(); const snapshot = h.store.snapshot(h.ref);
+    const h = fixture({ cli }); const snapshot = h.store.snapshot(h.ref);
     const row: any = snapshot.tables.entities.find(e => e.kind === 'execution' && e.id === h.historical.executionId);
     const value = JSON.parse(row.value); value.runtime.epoch += 1; row.value = JSON.stringify(value);
     h.store.restore(snapshot); await h.enrich();
     expect(h.store.authorizedExecutionObserver(h.ref, h.old, h.worker, h.historical)).toBe(false);
     expect(h.controller.currentRuntime()).toEqual(h.current);
   });
+});
+
+// TRAE uses the same structured transcript recovery, without a Codex App ledger.
+describe.each(['tmux', 'hc'])('TRAE historical observation on persistent %s', backend => {
+  const traex = (options: Parameters<typeof fixture>[0] = {}) => {
+    const h = fixture({ ...options, cli: 'traex', backend });
+    delete h.ds.session.codexAppDispatchLedger;
+    return h;
+  };
+  it('grants output-only recovery without rebinding either execution or needing an App ledger', async () => {
+    const h = traex(); await h.enrich();
+    expect(h.store.authorizedExecutionObserver(h.ref, h.old, h.worker, h.historical)).toBe(true);
+    expect(h.store.authorizedProducer(h.ref, h.old, h.worker)).toBe(false);
+    expect(h.controller.ingest(h.message('final_output'), h.worker).kind).toBe('historical');
+    expect(h.controller.ingest(h.message('turn_terminal'), h.worker).kind).toBe('historical');
+    expect(h.store.execution(h.ref, h.historical.executionId)).toMatchObject({ phase: 'succeeded', runtime: h.old });
+    expect(h.store.execution(h.ref, h.middle.executionId)).toMatchObject({ phase: 'submitting', runtime: h.current });
+    expect(h.controller.currentRuntime()).toEqual(h.current);
+  });
+  it.each(['prompt_ready', 'screen_update', 'managed_turn_origin', 'final_output_offer', 'turn_interrupt_result'])(
+    'does not grant %s control over the predecessor', async type => {
+      const h = traex(); await h.enrich();
+      expect(h.store.authorizedExecutionObserver(h.ref, h.old, h.worker, h.historical)).toBe(true);
+      const before = h.store.read(h.ref)!.revision;
+      expect(h.controller.ingest(h.message(type), h.worker).kind).toBe('reject');
+      expect(h.store.read(h.ref)!.revision).toBe(before);
+    });
+  it.each([
+    { native: 'different-conversation' },
+    { identity: { physicalId: '222:different-start' } },
+    { identity: { nativeGeneration: 'different-generation' } },
+    { identity: { proof: 'opaque' } },
+  ])('rejects non-reusable process or conversation identity: %j', async options => {
+    const h = traex(options); await h.enrich();
+    expect(h.store.authorizedExecutionObserver(h.ref, h.old, h.worker, h.historical)).toBe(false);
+    expect(h.controller.ingest(h.message('final_output'), h.worker).kind).toBe('reject');
+  });
+  it.each(['wrong-attempt', 'wrong-runtime', 'unknown-execution', 'stale-worker'])(
+    'rejects mismatched recovered evidence: %s', async failure => {
+      const h = traex(); await h.enrich();
+      expect(h.store.authorizedExecutionObserver(h.ref, h.old, h.worker, h.historical)).toBe(true);
+      const execution = failure === 'wrong-attempt' ? { ...h.historical, dispatchAttempt: 9 }
+        : failure === 'unknown-execution' ? { ...h.historical, executionId: 'unknown' } : h.historical;
+      if (failure === 'stale-worker') h.controller.bindWorker(3);
+      expect(h.controller.ingest(h.message('final_output', execution, failure === 'wrong-runtime' ? h.current : h.old), h.worker).kind).toBe('reject');
+      expect(h.store.execution(h.ref, h.historical.executionId)?.phase).toBe('reconciling');
+    });
 });

@@ -25604,7 +25604,10 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] final_output missing sessionId; accepting for compatibility (session=${ds.session.sessionId}, turn=${msg.turnId.substring(0, 8)})`);
         }
         const dedupeKey = finalOutputDedupeKey(ds, msg);
-        if (ds.lastBridgeEmittedUuid === dedupeKey) {
+        // Durable retries must recover the publication's actual messageId from
+        // TurnSendLedger, even if committing the output receipt failed after
+        // the provider accepted. The in-memory fast path proves no receipt.
+        if (ds.lastBridgeEmittedUuid === dedupeKey && !outputControl) {
           logger.debug(`[${t}] final_output deduped (key ${dedupeKey.substring(0, 48)})`);
           return { status: 'suppressed' };
         }
@@ -32077,7 +32080,12 @@ function setupWorkerHandlers(
           const existing = journal.read(snapshot.id);
           const frozen = journal.sink(msg.sessionId, msg.turnId);
           const requiredIm = frozen?.kind === 'im' && frozen.answerRequired ? frozen : undefined;
-          if (!existing && ds.initConfig?.finalOutputHandoff?.frozenImOnly && !requiredIm) throw new Error('output_im_origin_unproven');
+          // A retained terminal-local result has no original IM fence. Its
+          // worker persisted before IPC; only the host's exact observer proof
+          // may admit this exception, never a worker-declared historical flag.
+          const observed = snapshot.origin?.scope.runtime && sessionController?.store.authorizedExecutionObserver(
+            sessionController.ref, snapshot.origin.scope.runtime, snapshot.origin.producer, snapshot.origin.scope.execution);
+          if (!existing && ds.initConfig?.finalOutputHandoff?.frozenImOnly && !requiredIm && !observed) throw new Error('output_im_origin_unproven');
           const record = journal.accept(snapshot, existing?.sink ?? requiredIm ?? freezeOutputSink(ds, msg));
           await runOutput(record);
         } catch (error) { logger.warn(`[${t}] Universal output not acknowledged: ${String(error)}`); }
