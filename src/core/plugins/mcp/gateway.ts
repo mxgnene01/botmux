@@ -1165,6 +1165,12 @@ export async function runMcpGateway(): Promise<void> {
   if (env[MCP_GATEWAY_REQUIRED_ENV] === '1') {
     throw new Error('Botmux MCP Gateway host socket is unavailable; restart this Botmux session');
   }
+  // A CLI thread Botmux does not manage (no session id) has nothing to serve:
+  // no gateway socket to relay to and no session plugin manifest to expose.
+  // Exit at once instead of hosting an empty stdio server, so the globally
+  // installed CLI entry does not leave one idle interpreter per editor/agent
+  // thread — each costs a full runtime's RSS and never receives a tool call.
+  if (!env.BOTMUX_SESSION_ID?.trim()) return;
   // A managed Botmux session without plugin MCP contributions needs a stable,
   // empty server for the globally installed CLI entry. Never inspect descriptor
   // files from this CLI-side process.
@@ -1179,7 +1185,12 @@ export async function runMcpGateway(): Promise<void> {
     await connectPromise.catch(() => undefined);
     await gateway.close();
   }, reportCloseError);
-  const requestClose = () => { void close().catch(reportCloseError); };
+  // The gateway close tears down the transport, but stdin stays open (the CLI
+  // parent owns it), so the process would otherwise linger after SIGTERM with
+  // a dead gateway. Exit explicitly once the close settles.
+  const requestClose = () => {
+    void close().catch(reportCloseError).finally(() => process.exit(process.exitCode ?? 0));
+  };
   process.once('SIGINT', requestClose);
   process.once('SIGTERM', requestClose);
   await connectPromise;
