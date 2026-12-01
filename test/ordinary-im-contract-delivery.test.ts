@@ -46,7 +46,7 @@ function fixture() {
   const env: Record<string, any> = {
     pendingOrdinaryImDeliveries: pending, controllerForSession: () => controller,
     ensurePrincipalLaneInboundTurnBinding: vi.fn(), workerIpcBootstrapStates: new WeakMap(),
-    ORDINARY_IM_TRANSPORT_TIMEOUT_MS: 100, ORDINARY_IM_MAX_ATTEMPTS: 3,
+    ORDINARY_IM_TRANSPORT_TIMEOUT_MS: 100, ORDINARY_IM_ACK_BUDGET_MS: 10_000, ORDINARY_IM_MAX_ATTEMPTS: 3,
     logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() }, tag: () => 'receipt',
     getBot: () => ({ config: {} }),
     failOrdinaryImDelivery: failures, recordWorkerCommittedTurn: vi.fn(),
@@ -278,5 +278,52 @@ describe('ordinary IM delivery through the strict session contract', () => {
     await s.handle(s.receipt('turn_input_received'));
     s.env.settleOrdinaryImDeliveriesForWorker(s.worker, { suppressAllFailures: true, retiredBeforeCommit: true });
     expect(s.failures).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives the retry the rest of the ACK budget instead of failing after two short waits', () => {
+    const s = fixture();
+    s.env.ORDINARY_IM_MAX_ATTEMPTS = 2;
+    s.worker.send.mockImplementation(() => true); // IPC accepted, receipt never arrives
+    s.env.sendOrdinaryImDeliveryTracked(s.ds, { type: 'message', content: 'question', turnId: 'om_slow_ack' });
+    vi.advanceTimersByTime(100);
+    expect(s.worker.send).toHaveBeenCalledTimes(2);
+    expect(s.failures).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(9_800);
+    expect(s.failures).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(100);
+    expect(s.failures).toHaveBeenCalledTimes(1);
+  });
+
+  it('routes a receipt or commit with no pending record into late confirmation', () => {
+    const s = fixture();
+    const confirm = vi.fn();
+    s.env.confirmLateOrdinaryImDelivery = confirm;
+    s.env.acknowledgeOrdinaryImDeliveryReceipt(s.ds, 'om_late_ack', 1);
+    expect(confirm).toHaveBeenCalledWith(s.ds, 'om_late_ack');
+    s.env.completeOrdinaryImDelivery(s.ds, 'om_late_commit', 1);
+    expect(confirm).toHaveBeenCalledWith(s.ds, 'om_late_commit');
+  });
+
+  it('posts exactly one correction for a remembered unknown-outcome notice', () => {
+    const s = fixture();
+    const notices = new Map();
+    const reply = vi.fn(() => Promise.resolve());
+    const env: any = {
+      unconfirmedOrdinaryImNotices: notices,
+      ordinaryImNoticeKey: loadWorkerPoolFunction('ordinaryImNoticeKey', {}),
+      logger: s.env.logger, tag: () => 'receipt',
+      getBot: () => ({ config: {} }), botLocale: () => 'zh',
+      tr: (key: string, vars: any) => `${key}:${vars.turnId}`,
+      sessionAnchorId: () => 'anchor',
+      requireCallbacks: () => ({ sessionReply: reply }),
+    };
+    const confirm = loadWorkerPoolFunction('confirmLateOrdinaryImDelivery', env);
+    notices.set(`${s.ds.session.sessionId}:om_late`, { ds: s.ds, postedAt: Date.now() });
+    confirm(s.ds, 'om_late');
+    expect(reply).toHaveBeenCalledTimes(1);
+    expect(reply.mock.calls[0][1]).toBe('worker.input_delivery_confirmed_late:om_late');
+    expect(notices.size).toBe(0);
+    confirm(s.ds, 'om_late');
+    expect(reply).toHaveBeenCalledTimes(1);
   });
 });

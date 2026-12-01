@@ -16522,7 +16522,14 @@ const transferInputDispatchCallbacks = new WeakMap<TransferBufferedInput, () => 
 // cannot forge an option that bypasses the transfer gate.
 const transferReplacementForkBypass = new WeakSet<DaemonSession>();
 
+/** First wait for the worker's receipt ACK before the exact turn is re-sent. */
 const ORDINARY_IM_TRANSPORT_TIMEOUT_MS = 2_000;
+/** Total wall-clock budget for the receipt ACK across all attempts. A healthy
+ * worker can acknowledge several seconds late under load (observed ~8s on
+ * 2026-12-01), and the old fixed 2×2s budget then declared an UNKNOWN outcome
+ * for a turn that had in fact entered the queue. The second attempt waits out
+ * the rest of this budget instead of adding another duplicate send. */
+const ORDINARY_IM_ACK_BUDGET_MS = 10_000;
 const ORDINARY_IM_MAX_ATTEMPTS = 2;
 
 type OrdinaryImDelivery = {
@@ -16535,6 +16542,9 @@ type OrdinaryImDelivery = {
   message: Extract<DaemonToWorker, { type: 'message' | 'init' }>;
   turnId: string;
   attempt: number;
+  /** When tracking began; the ACK budget is measured from here so retries do
+   * not restart the clock. */
+  startedAt: number;
   received: boolean;
   transportConfirmed: boolean;
   /** At most one daemon ownership handoff may run for a logical delivery.
@@ -16548,6 +16558,59 @@ type OrdinaryImDelivery = {
  * daemon event has already been claimed by Lark dedup at this point, so losing
  * this in-memory delivery without retry would permanently drop the message. */
 const pendingOrdinaryImDeliveries = new Map<string, OrdinaryImDelivery>();
+
+/** Turns for which an UNKNOWN-outcome notice (`input_delivery_failed`) was
+ * already posted to the user, keyed by session + turn. A receipt or commit ACK
+ * that drains after the ACK budget proves the turn DID enter the worker, so it
+ * retracts the notice instead of leaving a false alarm standing. Bounded and
+ * time-limited: an ACK this late is stale news, not worth a second message. */
+type UnconfirmedOrdinaryImNotice = { ds: DaemonSession; postedAt: number };
+const UNCONFIRMED_ORDINARY_IM_NOTICE_TTL_MS = 10 * 60_000;
+const UNCONFIRMED_ORDINARY_IM_NOTICE_MAX = 64;
+const unconfirmedOrdinaryImNotices = new Map<string, UnconfirmedOrdinaryImNotice>();
+
+function ordinaryImNoticeKey(ds: DaemonSession, turnId: string): string {
+  return `${ds.session.sessionId}:${turnId}`;
+}
+
+function rememberUnconfirmedOrdinaryImNotice(ds: DaemonSession, turnId: string): void {
+  const now = Date.now();
+  for (const [key, notice] of unconfirmedOrdinaryImNotices) {
+    if (now - notice.postedAt > UNCONFIRMED_ORDINARY_IM_NOTICE_TTL_MS) {
+      unconfirmedOrdinaryImNotices.delete(key);
+    }
+  }
+  unconfirmedOrdinaryImNotices.set(ordinaryImNoticeKey(ds, turnId), { ds, postedAt: now });
+  while (unconfirmedOrdinaryImNotices.size > UNCONFIRMED_ORDINARY_IM_NOTICE_MAX) {
+    const oldest = unconfirmedOrdinaryImNotices.keys().next().value;
+    if (oldest === undefined) break;
+    unconfirmedOrdinaryImNotices.delete(oldest);
+  }
+}
+
+/** A receipt/commit ACK for a turn whose unknown-outcome notice already went
+ * out: post the correction once and forget the notice. */
+function confirmLateOrdinaryImDelivery(ds: DaemonSession, turnId: string): void {
+  const key = ordinaryImNoticeKey(ds, turnId);
+  const notice = unconfirmedOrdinaryImNotices.get(key);
+  if (!notice || notice.ds !== ds) return;
+  unconfirmedOrdinaryImNotices.delete(key);
+  logger.info(
+    `[${tag(ds)}] Late worker receipt confirms previously unconfirmed turn `
+    + `${turnId.substring(0, 16)}; retracting the delivery warning`,
+  );
+  const loc = botLocale(getBot(ds.larkAppId).config);
+  void requireCallbacks().sessionReply(
+    sessionAnchorId(ds),
+    tr('worker.input_delivery_confirmed_late', { turnId: turnId.substring(0, 16) }, loc),
+    'text',
+    ds.larkAppId,
+    turnId,
+  ).catch(err => logger.error(
+    `[${tag(ds)}] Failed to retract ordinary IM delivery warning: `
+    + `${err instanceof Error ? err.message : String(err)}`,
+  ));
+}
 
 /** A cached idle screen does not prove that a just-admitted message has been
  * committed by the worker. Automatic workspace recycling must preserve it. */
@@ -16920,6 +16983,12 @@ function reportOrdinaryTurnUndelivered(
   // silent scheduled turn stays suppressed as before. (isMeetingDrivenTurn
   // supersedes the pre-Plan-B `vcMeetingReceiver` blanket check.)
   if (isMeetingDrivenTurn(ds, turnId) || isSilentScheduledTurn(ds, turnId)) return;
+  // Only the UNKNOWN outcome can be retracted by a late ACK. The certain
+  // variants (rejected before admission / retired before CLI accept) state
+  // facts that a later receipt cannot contradict.
+  if (messageKey === 'worker.input_delivery_failed') {
+    rememberUnconfirmedOrdinaryImNotice(ds, turnId);
+  }
   const loc = botLocale(getBot(ds.larkAppId).config);
   void requireCallbacks().sessionReply(
     sessionAnchorId(ds),
@@ -16986,9 +17055,15 @@ function sendOrdinaryImDeliveryAttempt(record: OrdinaryImDelivery): boolean {
   record.received = false;
   record.transportConfirmed = false;
   const attempt = ++record.attempt;
+  // First attempt: short wait, then re-send once. The retry waits out whatever
+  // is left of the total ACK budget, so a late-but-real receipt still settles
+  // the turn instead of producing a false "cannot confirm" notice.
+  const waitMs = attempt <= 1
+    ? ORDINARY_IM_TRANSPORT_TIMEOUT_MS
+    : Math.max(0, record.startedAt + ORDINARY_IM_ACK_BUDGET_MS - Date.now());
   record.timer = setTimeout(() => {
     retryOrFailOrdinaryImDelivery(record, 'ipc_callback_timeout');
-  }, ORDINARY_IM_TRANSPORT_TIMEOUT_MS);
+  }, waitMs);
   record.timer.unref?.();
   try {
     record.worker.send(record.message, (err) => {
@@ -17087,6 +17162,7 @@ function sendOrdinaryImDeliveryTracked(
     message: scoped,
     turnId,
     attempt: 0,
+    startedAt: Date.now(),
     received: false,
     transportConfirmed: false,
   };
@@ -17128,7 +17204,10 @@ function acknowledgeOrdinaryImDeliveryReceipt(
 ): void {
   const key = ordinaryImDeliveryKey(ds, turnId, workerGeneration);
   const record = pendingOrdinaryImDeliveries.get(key);
-  if (!record) return;
+  if (!record) {
+    confirmLateOrdinaryImDelivery(ds, turnId);
+    return;
+  }
   if (!record.received) {
     record.received = true;
     clearOrdinaryImDeliveryTimer(record);
@@ -17154,6 +17233,7 @@ function completeOrdinaryImDelivery(
   const key = ordinaryImDeliveryKey(ds, turnId, workerGeneration);
   const record = pendingOrdinaryImDeliveries.get(key);
   if (record) clearOrdinaryImDelivery(record);
+  else confirmLateOrdinaryImDelivery(ds, turnId);
 }
 
 /** A worker's proven COMMIT or successful terminal settles only deliveries tracked
@@ -17339,6 +17419,7 @@ export function __testOnly_resetOrdinaryImDeliveries(): void {
     if (record.timer) clearTimeout(record.timer);
   }
   pendingOrdinaryImDeliveries.clear();
+  unconfirmedOrdinaryImNotices.clear();
 }
 
 export function isSessionTransferring(ds: DaemonSession): boolean {
