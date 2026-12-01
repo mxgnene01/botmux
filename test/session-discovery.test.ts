@@ -244,6 +244,9 @@ function setupMocks(opts: {
   dimsMap?: Record<string, string>;
   /** Read-only display metadata from the same exact pane as the dimensions. */
   paneNames?: Record<string, { window: string; title: string }>;
+  /** Separator tmux puts between `-p` fields. Real tmux >= 3.5 prints the
+   *  control character as octal text; older versions emit the raw byte. */
+  paneNamesSep?: '\\037' | '\x1f';
   /** Authoritative current viewport tail, not rollout/history text. */
   paneScreens?: Record<string, string>;
   claudeMeta?: Record<number, string>;
@@ -261,7 +264,7 @@ function setupMocks(opts: {
   /** Actual loaded binary, independent of argv[0] or a retargeted symlink. */
   executableMap?: Record<number, string>;
 }) {
-  const { paneLines, commMap = {}, cwdMap = {}, childMap = {}, cmdlineMap = {}, dimsMap = {}, paneNames = {}, paneScreens = {}, claudeMeta = {}, statMap = {}, bootTimeSeconds = 1_700_000_000, procFdMap = {}, executableMap = {} } = opts;
+  const { paneLines, commMap = {}, cwdMap = {}, childMap = {}, cmdlineMap = {}, dimsMap = {}, paneNames = {}, paneNamesSep = '\\037', paneScreens = {}, claudeMeta = {}, statMap = {}, bootTimeSeconds = 1_700_000_000, procFdMap = {}, executableMap = {} } = opts;
 
   // Replace blanket existsSync / readdirSync mocks with procFdMap-aware ones.
   mockExistsSync.mockImplementation((path: unknown) => {
@@ -343,7 +346,7 @@ function setupMocks(opts: {
       if (dims) {
         const names = paneNames[target];
         return names && cmdStr.includes('window_name') && cmdStr.includes('pane_title')
-          ? `${dims}\x1f${names.window}\x1f${names.title}` : dims;
+          ? `${dims}${paneNamesSep}${names.window}${paneNamesSep}${names.title}` : dims;
       }
       throw new Error('pane not found');
     }
@@ -1219,6 +1222,17 @@ describe('discoverAdoptableSessions', () => {
     expect(commands.filter(cmd => cmd.includes('pane_width'))).toHaveLength(1);
     expect(commands.some(cmd => cmd.includes('send-keys'))).toBe(false);
   });
+
+  it.each(['\\037', '\x1f'] as const)(
+    'keeps a pane whose display output separates fields with %j (tmux octal escape vs raw byte)', sep => {
+      setupMocks({ paneLines: '0:2.1 9100\n', commMap: { 9100: 'traex' }, cwdMap: { 9100: '/workspace/work' },
+        dimsMap: { '0:2.1': '208 153' }, paneNames: { '0:2.1': { window: 'work1', title: '⠸ #10 | work' } },
+        paneNamesSep: sep,
+      });
+      const [s] = discoverAdoptableSessions('traex');
+      expect(s).toMatchObject({ cliId: 'traex', cliPid: 9100, tmuxTarget: '0:2.1', paneCols: 208, paneRows: 153 });
+    },
+  );
 
   it('distinguishes same-directory TRAE panes by terminal title and window fallback', () => {
     setupMocks({ paneLines: '0:3.1 9200\n0:4.1 9300\n', commMap: { 9200: 'traex', 9300: 'traex' },

@@ -961,7 +961,9 @@ function getTmuxPaneMetadata(tmuxTarget: string): {
       `tmux display -t ${shellescape(tmuxTarget)} -p '#{pane_width} #{pane_height}\x1f#{window_name}\x1f#{pane_title}'`,
       { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], env: tmuxEnv() },
     ).trim();
-    const [dimensions, windowName, ...titleParts] = out.split('\x1f');
+    // tmux >= 3.5 renders control characters in `-p` output as octal text
+    // (`\037`), older versions emit the raw byte. Accept both.
+    const [dimensions, windowName, ...titleParts] = out.split(/\\037|\x1f/);
     const [colsStr, rowsStr] = dimensions!.split(' ');
     const cols = Number(colsStr);
     const rows = Number(rowsStr);
